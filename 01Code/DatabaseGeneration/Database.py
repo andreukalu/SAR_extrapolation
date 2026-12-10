@@ -50,7 +50,7 @@ class Database:
         """
         self.db = pd.read_pickle(self.db_path)
 
-    def merge_datasets(self,statistics=True):
+    def merge_datasets(self,statistics=True,directional_spectrum=True):
         """
         Function that creates the database dataframe by merging the FINO1 database with the SAR products Id and statistics
 
@@ -119,24 +119,51 @@ class Database:
                     # PSD fitting statistics
                     row['A'] = self.stats['A'].values
                     row['an1'] = self.stats['an1'].values
+                    row['an2'] = self.stats['an2'].values
+                    row['an3'] = self.stats['an3'].values
+                    row['an4'] = self.stats['an4'].values
                     row['f01'] = self.stats['f01'].values
                     row['f02'] = self.stats['f02'].values
+                    row['f03'] = self.stats['f03'].values
+                    row['f04'] = self.stats['f04'].values
+                    row['C'] = self.stats['C'].values
+                    row['results_dict'] = self.stats['results_dict'].values
                     row['fit_rmse'] = self.stats['fit_rmse'].values
                     
+                    if directional_spectrum == True:
+                        
+                        # Directional spectrum statistics
+                        row['S_f'] = [self.stats.S_f.values]
+                        row['model_psd'] = [self.stats.model_psd.values]
+                        row['freqs'] = [self.stats.R.values[0,:]]
+                        row['m0'] = self.stats['m0'].values
+                        row['m1'] = self.stats['m1'].values
+                        row['m2'] = self.stats['m2'].values
+                        row['m3'] = self.stats['m3'].values
+                        row['m4'] = self.stats['m4'].values
+                        row['theta_m'] = [self.stats.theta_m.values]
+                        row['spread'] = [self.stats.spread.values]
+                        row['S_f_max'] = [self.stats.S_f_max.values]
+
                 except Exception as e:
                     print(f'Could not add statistics')
                     print(f'Error: {type(e).__name__}: {e}')
                     traceback.print_exc()
             db = pd.concat([db,row])
 
+
         db = db.reset_index(drop=True)
 
         # Add created db to the database
         self.db = db
 
-        # Identify the atmospheric structures in the database
-        self.db = self.structure_identification()
-        
+        try:
+            # Identify the atmospheric structures in the database
+            self.db = self.structure_identification()
+        except Exception as e:
+            print(f'Error occurred while identifying atmospheric structures: {type(e).__name__}: {e}')
+            traceback.print_exc()
+
         # Save the database into a pickle
         self.save_db_to_pickle()
 
@@ -249,6 +276,14 @@ class Database:
             ncrs = self.tile['Sigma0_VV_no_targets'].values
             lat = self.tile.lat.values
             lon = self.tile.lon.values
+            S_f = self.tile.S_f.values
+            model_psd = self.tile.model_psd.values
+            S_f_max = self.tile.S_f_max.values
+            D_f = self.tile.D_f.values
+            theta_m = self.tile.theta_m.values
+            spread = self.tile.spread.values
+            theta = self.tile.T.values
+            freqs = self.tile.R.values
             f_x = self.tile.freq_x.values
             f_y = self.tile.freq_y.values
             phase_coherence = self.tile.phase_coherence.values
@@ -282,7 +317,7 @@ class Database:
 
             # Subset (numpy uses [row, col] = [y, x])
             psd = psd[np.ix_(idx_y, idx_x)]
-            detrended_psd = detrended_psd[np.ix_(idx_y, idx_x)]
+            # detrended_psd = detrended_psd[np.ix_(idx_y, idx_x)]
             phase_coherence = phase_coherence[np.ix_(idx_y, idx_x)]
             f_x_sub = f_x[idx_x]
             f_y_sub = f_y[idx_y]
@@ -318,41 +353,51 @@ class Database:
                 [theta_bins, theta_bins[1:] + np.pi]
             ) 
 
-            # Subplot 2: Binned significance
-            ax2 = fig.add_subplot(2, 3, 2, projection='polar')
-            wavelength = 1.0 / f_bins
-            mesh = ax2.pcolormesh(
-                theta_full,          # angular edges (radians)
-                wavelength,              # radial edges
-                sig_full,          # (n_theta, n_f)
+            # Subplot 2: Spectrum as a function of f
+            ax2 = fig.add_subplot(2, 3, 2)
+            ax2.plot(freqs[0,:],10*np.log10(S_f))
+            ax2.plot(freqs[0,:],10*np.log10(S_f_max+S_f))
+            ax2.plot(freqs[0,:],model_psd)
+
+            # ax2.set_xlim([1e-5,2e-3])
+            ax2.set_title('PSD as function of f', pad=20)
+            ax2.set_xlabel("f ['1/m']")
+            ax2.set_ylabel("S(f) [dB]")
+            ax2.set_xscale('log')
+
+            # Subplot 3: Detrended PSD
+            ax5 = fig.add_subplot(2, 3, 3, projection='polar')
+            mesh = ax5.pcolormesh(
+                theta,          # angular edges (radians)
+                freqs,              # radial edges
+                D_f/np.max(D_f)*2,          # (n_theta, n_f)
                 shading='auto',
                 cmap='viridis',
                 vmin=0,   # or whatever your lower bound is
-                vmax=10,
+                vmax=5,
             )
-
-            ax2.set_theta_zero_location('E')   # 0 rad to the right (= +freq_x)
-            ax2.set_theta_direction(1)         # counter-clockwise
-            ax2.set_rscale('log')
-            ax2.set_rlabel_position(270)       # radial labels position
-            ax2.set_title('Component with max coherence v1 (original)', pad=20)
-            fig.colorbar(mesh, ax=ax2, label='phase_coherence')
-
-            # Subplot 3: Detrended PSD
-            ax3 = fig.add_subplot(2, 3, 3)
-            ax3.ticklabel_format(axis='both', style='sci', scilimits=(-3, -3), useMathText=True)
-            mesh3 = ax3.pcolormesh(f_x_sub, f_y_sub, 10*np.log10(detrended_psd), shading='auto')
-            ax3.set_xlabel('f_y [1/m]')
-            ax3.set_ylabel('f_x [1/m]')
-            ax3.set_xlim([-1e-3, 1e-3])
-            ax3.set_ylim([-1e-3, 1e-3])
-            ax3.set_title(fname, fontsize=8)
-            mesh3.set_clim([0,10])
-            fig.colorbar(mesh1, ax=ax3)
+            ax5.set_theta_zero_location('E')   # 0 rad to the right (= +freq_x)
+            ax5.set_theta_direction(1)         # counter-clockwise
+            ax5.set_rscale('log')
+            ax5.set_rlabel_position(270)       # radial labels position
+            ax5.set_title('Directional spectrum', pad=20)
+            ax5.set_rlim([freqs[0,2],2e-3])
+            mesh.set_clim([0,1])
+            fig.colorbar(mesh, ax=ax5, label='D_f')
+            # ax3 = fig.add_subplot(2, 3, 3)
+            # ax3.ticklabel_format(axis='both', style='sci', scilimits=(-3, -3), useMathText=True)
+            # mesh3 = ax3.pcolormesh(f_x_sub, f_y_sub, 10*np.log10(detrended_psd), shading='auto')
+            # ax3.set_xlabel('f_y [1/m]')
+            # ax3.set_ylabel('f_x [1/m]')
+            # ax3.set_xlim([-1e-3, 1e-3])
+            # ax3.set_ylim([-1e-3, 1e-3])
+            # ax3.set_title(fname, fontsize=8)
+            # mesh3.set_clim([0,10])
+            # fig.colorbar(mesh1, ax=ax3)
 
             ax4 = fig.add_subplot(2, 3, 4)
             # Render spatial tile using longitude/latitude coordinates
-            mesh4 = ax4.pcolormesh(lon, lat, ncrs, shading='auto', vmin=0, vmax=0.1)
+            mesh4 = ax4.pcolormesh(lon, lat, ncrs/np.nanpercentile(ncrs,90), shading='auto', vmin=0, vmax=1)
             ax4.set_xlabel('Lon [deg]')
             ax4.set_ylabel('Lat [deg]')
             fig.colorbar(mesh4, ax=ax4)
@@ -362,7 +407,7 @@ class Database:
                 0.05,
                 0.92,
                 f"bRi: {self.sar_product_meteo['Ri']:.3f}",
-                transform=ax3.transAxes,
+                transform=ax4.transAxes,
                 color="white",
                 bbox=dict(facecolor="black", alpha=0.6),
             )
@@ -371,7 +416,7 @@ class Database:
             ax4.text(0.05,
                 0.82,
                 rf"$\alpha$: {self.sar_product_meteo['wind_shear_exponent']:.3f}",
-                transform=ax3.transAxes,
+                transform=ax4.transAxes,
                 color="white",
                 bbox=dict(facecolor="black", alpha=0.6),
             )
@@ -381,7 +426,7 @@ class Database:
                 0.05,
                 0.72,
                 f"L: {self.sar_product_meteo['L']:.3f}",
-                transform=ax3.transAxes,
+                transform=ax4.transAxes,
                 color="white",
                 bbox=dict(facecolor="black", alpha=0.6),
             )
@@ -391,48 +436,69 @@ class Database:
             sig_2d_trim = sig_2d                       # (n_f, n_θ)
             sig_full = np.concatenate([sig_2d_trim, sig_2d_trim], axis=1)   # (n_f, 2 n_θ)
 
-            ax5 = fig.add_subplot(2, 3, 5, projection='polar')
-            wavelength = 1.0 / f_bins
-            mesh = ax5.pcolormesh(
-                theta_full,          # angular edges (radians)
-                wavelength,              # radial edges
-                sig_full,          # (n_theta, n_f)
-                shading='auto',
-                cmap='viridis',
-                vmin=0,   # or whatever your lower bound is
-                vmax=5,
-            )
+            
+            # Subplot 2: Spectrum as a function of f
+            ax2 = fig.add_subplot(2, 3, 5)
+            ax2.plot(freqs[0,:],np.unwrap(theta_m,period=180))
 
-            ax5.set_theta_zero_location('E')   # 0 rad to the right (= +freq_x)
-            ax5.set_theta_direction(1)         # counter-clockwise
-            ax5.set_rscale('log')
-            ax5.set_rlabel_position(270)       # radial labels position
-            ax5.set_title('Component with max coherence v2', pad=20)
-            fig.colorbar(mesh, ax=ax5, label='phase_coherence')
+            ax2.set_xlim([0,2e-3])
+            ax2.set_title('PSD as function of f', pad=20)
+            ax2.set_xlabel("f ['1/m']")
+            ax2.set_ylabel("theta [deg]")
+            ax2.set_ylim([0,180])
+
+            # ax5 = fig.add_subplot(2, 3, 5, projection='polar')
+            # wavelength = 1.0 / f_bins
+            # mesh = ax5.pcolormesh(
+            #     theta_full,          # angular edges (radians)
+            #     wavelength,              # radial edges
+            #     sig_full,          # (n_theta, n_f)
+            #     shading='auto',
+            #     cmap='viridis',
+            #     vmin=0,   # or whatever your lower bound is
+            #     vmax=5,
+            # )
+
+            # ax5.set_theta_zero_location('E')   # 0 rad to the right (= +freq_x)
+            # ax5.set_theta_direction(1)         # counter-clockwise
+            # ax5.set_rscale('log')
+            # ax5.set_rlabel_position(270)       # radial labels position
+            # ax5.set_title('Component with max coherence v2', pad=20)
+            # fig.colorbar(mesh, ax=ax5, label='phase_coherence')
            
             # Subplot 6: Phase coherence
-            sig_2d = (mean_phase_coherence_2d[:-1,:]-global_mean_coherence[:-1,:])
-            sig_2d_trim = sig_2d                       # (n_f, n_θ)
-            sig_full = np.concatenate([sig_2d_trim, sig_2d_trim], axis=1)   # (n_f, 2 n_θ)
+            
+            ax2 = fig.add_subplot(2, 3, 6)
+            ax2.plot(freqs[0,2:],spread[2:])
 
-            ax6 = fig.add_subplot(2, 3, 6, projection='polar')
-            wavelength = 1.0 / f_bins
-            mesh = ax6.pcolormesh(
-                theta_full,          # angular edges (radians)
-                wavelength,              # radial edges
-                sig_full,          # (n_theta, n_f)
-                shading='auto',
-                cmap='viridis',
-                vmin=0,   # or whatever your lower bound is
-                vmax=0.5,
-            )
+            ax2.set_xlim([0,2e-3])
+            ax2.set_title('Angular spread', pad=20)
+            ax2.set_xlabel("f ['1/m']")
+            ax2.set_ylabel("Spread [-]")
+            ax2.set_ylim([0,5])
 
-            ax6.set_theta_zero_location('E')   # 0 rad to the right (= +freq_x)
-            ax6.set_theta_direction(1)         # counter-clockwise
-            ax6.set_rscale('log')
-            ax6.set_rlabel_position(270)       # radial labels position
-            ax6.set_title('Component with max coherence v2', pad=20)
-            fig.colorbar(mesh, ax=ax6, label='phase_coherence')
+            # sig_2d = (mean_phase_coherence_2d[:-1,:]-global_mean_coherence[:-1,:])
+            # sig_2d_trim = sig_2d                       # (n_f, n_θ)
+            # sig_full = np.concatenate([sig_2d_trim, sig_2d_trim], axis=1)   # (n_f, 2 n_θ)
+
+            # ax6 = fig.add_subplot(2, 3, 6, projection='polar')
+            # wavelength = 1.0 / f_bins
+            # mesh = ax6.pcolormesh(
+            #     theta_full,          # angular edges (radians)
+            #     wavelength,              # radial edges
+            #     sig_full,          # (n_theta, n_f)
+            #     shading='auto',
+            #     cmap='viridis',
+            #     vmin=0,   # or whatever your lower bound is
+            #     vmax=0.5,
+            # )
+
+            # ax6.set_theta_zero_location('E')   # 0 rad to the right (= +freq_x)
+            # ax6.set_theta_direction(1)         # counter-clockwise
+            # ax6.set_rscale('log')
+            # ax6.set_rlabel_position(270)       # radial labels position
+            # ax6.set_title('Component with max coherence v2', pad=20)
+            # fig.colorbar(mesh, ax=ax6, label='phase_coherence')
 
             # Save the figure
             base = fname[:-3] if fname.endswith('.nc') else fname

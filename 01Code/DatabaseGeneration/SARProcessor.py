@@ -6,6 +6,7 @@ import matplotlib as mpl
 import matplotlib.pyplot as plt
 import pandas as pd
 from scipy.ndimage import uniform_filter, maximum_filter
+from scipy.ndimage import convolve
 from scipy.signal import detrend
 from scipy.optimize import least_squares
 import scipy
@@ -13,6 +14,9 @@ import traceback
 import glob
 import pickle
 import numpy as np
+from scipy.special import erf
+from scipy.ndimage import map_coordinates
+from scipy.integrate import trapezoid
 
 # SAR file processor class
 """
@@ -90,7 +94,7 @@ class SARProcessor:
         self.height = height
 
     ############## METHODS ############
-    def process_sar_files(self, psd = True, statistics = True, autocorr = False, wavelet = False):
+    def process_sar_files(self, psd = True, directional_spectrum = True, statistics = True, autocorr = False, wavelet = False):
         """
             Process the SAR .nc files within src_path. Tiles at the coordinates of interest with dimensions
             width and height are cutted out from the complete image, thus reducing the dataset weight.
@@ -113,7 +117,7 @@ class SARProcessor:
 
         # Process each .nc SAR measurement file
         for file in files:
-            print(f'Processing file {file}')
+            print(f'Processing file {file}',flush=True)
             try:
                 # Read the .nc file
                 self.read_file(file)
@@ -126,6 +130,9 @@ class SARProcessor:
 
                 if psd: # Compute the 2D PSDs of the tile using the Welch method
                     self.compute_welch_2D(tile_size=(1024, 1024), overlap=0.4, window='hamming', return_db=True)
+
+                if directional_spectrum:
+                    self.compute_directional_spectrum()
 
                 if statistics:
                     self.compute_PSD_statistics(f_bins=np.arange(1e-4, 5e-3, 1e-4),theta_bins=np.deg2rad(np.arange(0, 181, 15)))
@@ -148,7 +155,7 @@ class SARProcessor:
                 traceback.print_exc()
                 continue
 
-    def process_single_sar_file(self,filename,psd=True,statistics=True,autocorr=False,wavelet=False):
+    def process_single_sar_file(self,filename,psd=True,directional_spectrum=True,statistics=True,autocorr=False,wavelet=False):
             """
                 Process a single SAR .nc file within src_path. Tiles at the coordinates of interest with dimensions
                 width and height are cutted out from the complete image, thus reducing the dataset weight.
@@ -170,7 +177,7 @@ class SARProcessor:
             file = os.path.join(self.src_path,filename)
     
             # Process each .nc SAR measurement file
-            print(f'Processing file {file}')
+            print(f'Processing file {file}',flush=True)
             try:
                 # Read the .nc file
                 self.read_file(file)
@@ -182,13 +189,18 @@ class SARProcessor:
                 self.filter_objects(num_guard=20, num_ref=20, pfa=1e-3)
 
                 if psd: # Compute the 2D PSD of the tile using the Welch method
-                    self.compute_welch_2D(tile_size=(1024, 1024), overlap=0.4, window='hamming', return_db=True)
+                    self.compute_welch_2D(tile_size=(2048, 2048), overlap=0.75, window='hamming', return_db=True)
+
+                if directional_spectrum: # Compute the directional spectrum
+                    self.compute_directional_spectrum()
+                    
+                    self.compute_spectral_moments()
 
                 if statistics: # Compute the PSD statistics
                     
                     if psd == False: # If PSD is not to be computed, try to obtain the already processed PSD
                         self.read_single_sar_postprocessed_file(os.path.basename(file).split('.')[0] + '.nc')
-                    self.compute_PSD_statistics(f_bins=np.arange(1e-4, 5e-3, 1e-4),theta_bins=np.deg2rad(np.arange(0, 181, 15)))
+                    self.compute_PSD_statistics(f_bins=np.arange(1e-4, 5e-3, 1e-4),theta_bins=np.deg2rad(np.arange(0, 181, 15)),model_type='bode')
 
                 if wavelet: # Compute the wavelet transform of the tile
                     self.compute_wavelet_2D()
@@ -200,7 +212,7 @@ class SARProcessor:
                 del self.ds
 
                 # Save the processed tile
-                self.write_product(os.path.basename(file).split('.')[0], psd=psd, statistics=statistics,autocorr=autocorr, wavelet=wavelet)
+                self.write_product(os.path.basename(file).split('.')[0], psd=psd,directional_spectrum=directional_spectrum, statistics=statistics,autocorr=autocorr, wavelet=wavelet)
             
             except Exception as e:
                 print(f'Could not process file {file}')
@@ -244,7 +256,7 @@ class SARProcessor:
                 var_info = {var: (dataset.variables[var].dimensions, dataset.variables[var].shape) for var in dataset.variables}
             print(var_info)
 
-    def write_product(self,filename,psd=True,statistics=True,autocorr=False,wavelet=False):
+    def write_product(self,filename,psd=True,directional_spectrum=True,statistics=True,autocorr=False,wavelet=False):
         """
             Function to save processed tiles as pickles
         
@@ -280,32 +292,59 @@ class SARProcessor:
             self.tile['power'] = self.power
             self.tile['phase_coherence'] = self.phase_coherence
 
+        if directional_spectrum:
+            
+            self.tile['p_psd'] = (('freq_d', 'theta_d'), self.p_psd)
+            self.tile['S_f'] = self.S_f
+            self.tile['D_f'] = (('freq_d', 'theta_d'), self.D_f)
+            self.tile['R'] = (('freq_d', 'theta_d'), self.R)
+            self.tile['T'] = (('freq_d', 'theta_d'), self.T)
+            
         if statistics:
+            self.tile['psd'] = self.psd
             self.tile['phase_coherence'] = self.phase_coherence
-            self.tile['max_component'] = (('freq', 'theta'), self.max_component)
-            self.tile['min_component'] = (('freq', 'theta'), self.min_component)
-            self.tile['mean_component'] = (('freq', 'theta'), self.mean_component)
-            self.tile['max_component_coherence'] = (('freq', 'theta'), self.max_component_coherence)
-            self.tile['anisotropy'] = self.anisotropy
-            self.tile['phase_coherence_max'] = (('freq', 'theta'), self.phase_coherence_max)
-            self.tile['max_phase_coherence'] = (('freq', 'theta'), self.max_phase_coherence)
-            self.tile['min_phase_coherence'] = (('freq', 'theta'), self.min_phase_coherence)
-            self.tile['mean_phase_coherence'] = (('freq', 'theta'), self.mean_phase_coherence)
-            self.tile['max_significance'] = (('freq', 'theta'), self.max_significance)
-            self.tile['mean_significance'] = (('freq', 'theta'), self.mean_significance)
-            self.tile['min_significance'] = (('freq', 'theta'), self.min_significance)
-            self.tile['psd_max'] = self.psd_max
-            self.tile['A'] = self.A
-            self.tile['an1'] = self.an1
-            self.tile['f01'] = self.f01
-            self.tile['f02'] = self.f02
-            self.tile['detrended_psd'] = (('freq_x', 'freq_y'), self.detrended_psd)
-            self.tile['model_psd'] = (('freq_x', 'freq_y'), self.model_psd)
-            self.tile['fit_rmse'] = self.fit_rmse
+            self.stats['max_component'] = (('freq', 'theta'), self.max_component)
+            self.stats['min_component'] = (('freq', 'theta'), self.min_component)
+            self.stats['mean_component'] = (('freq', 'theta'), self.mean_component)
+            self.stats['max_component_coherence'] = (('freq', 'theta'), self.max_component_coherence)
+            self.stats['anisotropy'] = self.anisotropy
+            self.stats['phase_coherence_max'] = (('freq', 'theta'), self.phase_coherence_max)
+            self.stats['max_phase_coherence'] = (('freq', 'theta'), self.max_phase_coherence)
+            self.stats['min_phase_coherence'] = (('freq', 'theta'), self.min_phase_coherence)
+            self.stats['mean_phase_coherence'] = (('freq', 'theta'), self.mean_phase_coherence)
+            self.stats['max_significance'] = (('freq', 'theta'), self.max_significance)
+            self.stats['mean_significance'] = (('freq', 'theta'), self.mean_significance)
+            self.stats['min_significance'] = (('freq', 'theta'), self.min_significance)
+            self.stats['psd_max'] = self.psd_max
+            self.stats['A'] = self.A
+            self.stats['an1'] = self.an1
+            self.stats['an2'] = self.an2
+            self.stats['an3'] = self.an3
+            self.stats['an4'] = self.an4
+            self.stats['f01'] = self.f01
+            self.stats['f02'] = self.f02
+            self.stats['f03'] = self.f03
+            self.stats['f04'] = self.f04
+            self.stats['C'] = self.C
+            self.stats['results_dict'] = str(self.results_dict)
+            self.stats['detrended_psd'] = self.detrended_psd
+            self.stats['model_psd'] = self.model_psd
+            self.stats['fit_rmse'] = self.fit_rmse
             self.stats['f_bins'] = self.f_bins
             self.stats['theta_bins'] = self.theta_bins
-            if getattr(self, "tile", None) is not None and "psd" in self.stats:
-                self.stats = self.stats.drop_vars("psd")
+
+            if directional_spectrum: 
+                self.stats['S_f'] = self.S_f
+                self.stats['freqs'] = self.R[1,:]
+                self.stats['m0'] = self.m0
+                self.stats['m1'] = self.m1
+                self.stats['m2'] = self.m2
+                self.stats['m3'] = self.m3
+                self.stats['m4'] = self.m4
+                self.stats['theta_m'] = self.theta_m
+                self.stats['spread'] = self.spread
+                self.stats['S_f_max'] = self.S_f_max
+
             if getattr(self, "tile", None) is not None and "Sigma0_VH" in self.stats:
                 self.stats = self.stats.drop_vars("Sigma0_VH")
             if getattr(self, "tile", None) is not None and "Sigma0_VV" in self.stats:
@@ -321,7 +360,7 @@ class SARProcessor:
         if wavelet:
             self.tile.update(self.stats)
 
-        if psd == True or autocorr == True or wavelet == True:
+        if psd == True or autocorr == True or wavelet == True or directional_spectrum == True:
             # Save the tile pickle
             self.tile.to_netcdf(full_path)
 
@@ -482,53 +521,57 @@ class SARProcessor:
 
         return self.tile
 
-    def cfar_mask_2d_numpy(self, arr, num_guard=3, num_ref=6, pfa=1e-4):
+    def cfar_mask_2d_numpy(self, arr, num_guard=2, num_ref=8, pfa=1e-4, min_ref=10, out_nan_margin=5):
         """
-        NumPy 2D CA-CFAR implementation operating on spatial arrays for target detection.
-
-        Params:
-        arr : xr.Array
-            Input SAR image array
-        num_guard : integer
-            guard pixels for the filter
-        num_ref : integer
-            reference pixels for the filter
-        pfa : float
-            Probability of false alarm for the filter.
-
-        Return:
-        arr_clean : xr.Array
-            Array after removal of objects detected by the CA-CFAR filter
-        target_mask : xr.Array
-            Mask with the identified objects 
+        arr: 2D array, linear power NRCS (NOT dB)
+        Cross-shaped CA-CFAR window.
         """
         nan_mask = np.isnan(arr)
-        arr_filled = np.nan_to_num(arr, nan=0.0).astype(np.float64)
+        arr_f = np.nan_to_num(arr, nan=0.0).astype(np.float64)
+        valid = (~nan_mask).astype(np.float64)
 
-        guard_size = 2 * num_guard + 1
-        total_size = 2 * (num_guard + num_ref) + 1
-        n_ref_cells = (total_size**2) - (guard_size**2)
+        R, G = num_ref, num_guard
+        size = 2 * (R + G) + 1
+        c = R + G
 
-        # Scipy uniform filter to compute local reference sums
-        sum_total = uniform_filter(arr_filled, size=total_size) * (total_size**2)
-        sum_guard = uniform_filter(arr_filled, size=guard_size) * (guard_size**2)
+        # Cross kernel: range + azimuth arms, guard+CUT removed
+        kern = np.zeros((size, size), dtype=np.float64)
+        kern[c, :] = 1.0
+        kern[:, c] = 1.0
+        kern[c - G : c + G + 1, c - G : c + G + 1] = 0.0
 
-        # Calculate noise power and dynamic threshold factor (alpha)
-        noise_power = (sum_total - sum_guard) / n_ref_cells
-        alpha = n_ref_cells * (pfa**(-1.0 / n_ref_cells) - 1.0)
-        threshold = alpha * noise_power
+        # Per-pixel reference sum and valid reference count
+        sum_sig   = convolve(arr_f, kern, mode='constant', cval=0.0)
+        cnt_valid = convolve(valid, kern, mode='constant', cval=0.0)
 
-        # Target detection decision
-        target_mask = (arr_filled > threshold) & (~nan_mask)
+        # Avoid division by zero / too-few references
+        ok = cnt_valid >= min_ref
+        cnt_safe = np.maximum(cnt_valid, 1.0)
 
+        noise = sum_sig / cnt_safe
+        alpha = cnt_safe * (pfa ** (-1.0 / cnt_safe) - 1.0)
+        threshold = alpha * noise
+
+        mask = (arr_f > threshold) & (~nan_mask) & ok
+        
         arr_clean = arr.copy()
-        arr_clean[target_mask] = np.nan
+        arr_clean[mask] = np.nan
 
-        return arr_clean, target_mask
+        if out_nan_margin > 0:
+            out_nan = np.isnan(arr_clean)
+            dilated = maximum_filter(
+                out_nan.astype(np.uint8),
+                size=2 * out_nan_margin + 1,
+                mode='constant', cval=0
+            ).astype(bool)
+            # apply dilation to the output array (keeps original NaNs too)
+            arr_clean[dilated] = np.nan
+
+        return arr_clean, mask
 
 
     def filter_objects(self, var_name='Sigma0_VV', spatial_dims=None, 
-                            num_guard=20, num_ref=20, pfa=1e-3):
+                            num_guard=8, num_ref=8, pfa=1e-3):
         """
         Apply CFAR Target Masking directly to the previously cropped tile.
         Auto-detects spatial dimensions if spatial_dims is None.
@@ -562,6 +605,7 @@ class SARProcessor:
             cleaned, mask = self.cfar_mask_2d_numpy(
                 arr, num_guard=num_guard, num_ref=num_ref, pfa=pfa
             )
+            # Remove 5 pixels around detection
             return cleaned, mask
 
         # Execute ufunc across x and y spatial dimensions
@@ -822,14 +866,15 @@ class SARProcessor:
         
         return psd_da
 
-    def compute_PSD_statistics(self, f_bins=np.arange(1e-4, 5e-3, 1e-4),theta_bins=np.deg2rad(np.arange(0, 181, 15))):
+    def compute_PSD_statistics(self, f_bins=np.arange(1e-4, 5e-3, 1e-4),theta_bins=np.deg2rad(np.arange(0, 181, 15)),f_lim=1e-1,model_type='vonkarman'):
         
         # Compute the statistics of the PSD
         max_component, min_component, mean_component, max_component_coherence = self.compute_max_psd_component_f(f_bins,theta_bins)
         anisotropy = self.compute_anisotropy_f(f_bins)
         phase_coherence_max, max_phase_coherence, min_phase_coherence, mean_phase_coherence = self.compute_phase_coherence_f(f_bins,theta_bins)
         max_significance, mean_significance, min_significance = self.compute_component_significance(f_bins,theta_bins)
-        A, an1, f01, f02, detrended_psd, model_psd, fit_rmse = self.fit_psd_trend()
+        A = an1 = an2 = an3 = an4 = f01 = f02 = f03 = f04 = C = detrended_psd = model_psd = fit_rmse = results_dict = None
+        A, an1, an2, an3, an4, f01, f02, f03, f04, C, detrended_psd, model_psd, fit_rmse = self.fit_psd_trend(f_lim=f_lim,model_type=model_type)
         
         # Set the processed information as class attributes
         self.max_component = max_component
@@ -846,15 +891,198 @@ class SARProcessor:
         self.min_significance = min_significance
         self.A = A
         self.an1 = an1
+        self.an2 = an2
+        self.an3 = an3
+        self.an4 = an4
         self.f01 = f01
         self.f02 = f02
+        self.f03 = f03
+        self.f04 = f04
+        self.C = C
+        self.results_dict = results_dict
         self.detrended_psd = detrended_psd
         self.model_psd = model_psd
         self.fit_rmse = fit_rmse
         self.f_bins = f_bins
         self.theta_bins = theta_bins
 
-    def fit_psd_trend(self, f_lim = 1e-2, in_db=True):
+    def compute_spectral_moments(self, num_moments=5):
+        """
+        Computes the spectral moments m_n = \int f^n * S(f) df.
+        
+        Assumes self.f is the frequency/wavenumber array (1/m)
+        and self.S_dB is the spectral density in decibels (dB).
+        """
+        # 1. Convert from dB to linear amplitude
+        # If your data is Power Spectral Density (PSD), usually it's 10*log10(S).
+        # If it's an amplitude spectrum, it would be 20*log10(S). Adjust if needed.
+        f = self.R[0,:]
+        S_linear = self.S_f*self.psd_max
+        dr = f[1] - f[0]  # Assuming uniform spacing
+        f_log = np.logspace(np.log10(f[1]), np.log10(f[-1]), num=500)  # Log-spaced frequencies for interpolation
+        dr_log = np.diff(f_log, prepend=f_log[0])    # array, shape (500,)
+        S_dens = S_linear / dr          # density
+        S_dens_log = 10**np.interp(np.log10(f_log), np.log10(f[f>0]), np.log10(S_dens[f>0]))
+
+        S_linear = S_dens_log * dr_log      # new bin energy
+        f = f_log
+
+        # Ensure frequencies are sorted for integration
+        if f[0] > f[-1]:
+            f_sorted = f[::-1]
+            S_sorted = S_linear[::-1]
+        else:
+            f_sorted = f
+            S_sorted = S_linear
+
+        S_sorted = S_sorted#[f_sorted<=5e-3]
+        f_sorted = f_sorted#[f_sorted<=5e-3]
+        moments = np.zeros(num_moments+1)
+        
+        # 2. Integrate for each moment, including m_{-1}
+        orders = [-1] + list(range(num_moments + 1))
+        moments = {n: np.sum(f_sorted**n * S_sorted) for n in orders}
+
+        # 3. Standard wave parameters
+        self.m0   = moments[0]
+        self.m1   = moments.get(1)
+        self.m2   = moments.get(2)
+        self.m3   = moments.get(3)
+        self.m4 = moments[-1]                    # energy moment  ∫ S/f df
+        
+        return moments
+
+    def compute_structures_main_direction(self):
+        """
+        theta: 1D array of angular edges (radians), length n_theta + 1
+        D_f:   2D array (n_theta, n_f) of linear spectral density
+        
+        Returns:
+        a1, b1, theta_m : 1D arrays of length n_f
+        """
+
+        theta = self.T[:,0]
+        r     = self.R[0,:]
+        dtheta = theta[1] - theta[0]
+        dr     = r[1] - r[0]
+        D_f = self.D_f
+
+        theta_centers = self.T[:, 0]  # Shape: (360,)
+        D_f = self.D_f  # Shape: (360, n_f)
+
+        # 2. Expand theta to (360, 1) for broadcasting
+        theta_2d = theta_centers[:, np.newaxis]
+
+        # 3. Calculate directional step size (dtheta) in radians
+        # For 360 uniform bins covering 360 degrees, dtheta = 2*pi / 360
+        dtheta = 2 * np.pi / len(theta_centers)
+
+        # 4. Integrate using rectangular summation (exact for uniform periodic data)
+        total_energy = np.sum(D_f, axis=0) * dtheta
+
+        # Compute 2nd order Fourier components
+        int_a2 = np.sum(np.cos(2 * theta_2d) * self.D_f, axis=0) * dtheta
+        int_b2 = np.sum(np.sin(2 * theta_2d) * self.D_f, axis=0) * dtheta
+
+        a2 = int_a2 / total_energy
+        b2 = int_b2 / total_energy
+
+        # Principal direction (modulo 180 degrees)
+        theta_m = 0.5 * np.arctan2(b2, a2)
+        theta_m_deg = np.degrees(theta_m) % 180.0
+
+        # Directional spread
+        spread = 1/(np.std(D_f,axis=0)/np.median(D_f,axis=0))
+
+        self.theta_m = theta_m_deg
+        self.spread = spread
+
+        # Get the psd component at the main direction (theta_m) for each frequency
+        # Find the index of theta_m in the theta array
+        theta_m_idx = np.argmin(np.abs(theta_centers[:, np.newaxis] - theta_m[np.newaxis, :]), axis=0)
+        # self.S_f_max = self.p_psd[theta_m_idx, np.arange(self.p_psd.shape[1])] - self.S_f
+        self.S_f_max = np.sum(self.p_psd * dtheta, axis=0) * r * dr - self.S_f
+
+        return a2, b2, theta_m_deg, spread 
+    
+    def compute_directional_spectrum(self, n_r=None, n_theta=360, in_db=True):
+        """
+        Compute the directional spectrum of a 2D PSD.
+
+        Parameters
+        ----------
+        n_r : int, optional
+            Number of radial samples. Defaults to the number of frequency bins.
+        n_theta : int
+            Number of angular samples.
+        in_db : bool
+            If True, convert the stored PSD from dB to linear before processing.
+
+        Sets
+        ----
+        self.p_psd : (n_theta, n_r) polar PSD samples
+        self.S_f   : (n_r,)         radially-integrated PSD
+        self.D_f   : (n_theta, n_r) directional distribution (sums to 1 over θ)
+        self.R, self.T : polar coordinate meshes
+        self.r, self.theta : 1D coordinate arrays
+        """
+        psd = self.psd.values
+        if in_db:
+            psd = 10 ** (psd / 10.0)
+
+        fx = self.psd['freq_x'].values
+        fy = self.psd['freq_y'].values
+
+        # --- Find DC pixel index ---
+        ix0 = int(np.where(fx==0)[0])
+        iy0 = int(np.where(fy==0)[0])
+
+        # --- Pixel-space spacing (assumes uniform grids) ---
+        dfx = fx[1] - fx[0]
+        dfy = fy[1] - fy[0]
+        # Radius in *frequency* units
+        f_max = np.hypot(max(abs(fx[0]), abs(fx[-1])),
+                        max(abs(fy[0]), abs(fy[-1])))
+
+        if n_r is None:
+            n_r = min(len(fx), len(fy))
+
+        theta = np.linspace(0, 2 * np.pi, n_theta, endpoint=False)
+        r     = np.linspace(0, f_max, n_r)
+        R, T  = np.meshgrid(r, theta)          # (n_theta, n_r)
+
+        # --- Convert frequency-radius back to pixel indices ---
+        X_idx = ix0 + (R * np.cos(T)) / dfx
+        Y_idx = iy0 + (R * np.sin(T)) / dfy
+
+        p_psd = map_coordinates(
+            psd, [Y_idx, X_idx], order=1, mode='nearest'
+        )
+
+        # --- Radial PSD S(f) = ∫ p(f, θ) dθ (optionally × r dr Jacobian) ---
+        dtheta = theta[1] - theta[0]
+        dr     = r[1] - r[0]
+        S_f = np.sum(p_psd * dtheta, axis=0) * r * dr # add  * r * dr if you want to include the Jacobian for polar coordinates
+        
+        S_theta = np.sum(p_psd, axis=0)
+        # --- Directional distribution D(f, θ), sum over θ = 1 ---
+        D_f = np.divide(
+            p_psd,
+            S_theta[None, :],
+            out=np.full_like(p_psd, 1.0 / n_theta),
+            where=S_theta[None, :] > 0
+        )
+        
+        S_f = 2*np.pi*np.median(p_psd,axis=0)*1 * r * dr # 1.44 is the correction factor of theoretical chi-squared median-to-mean ratio for 2 degrees of freedom
+
+        self.p_psd, self.S_f, self.D_f = p_psd, S_f, D_f
+        self.R, self.T = R, T
+        self.r, self.theta = r, theta
+        
+        self.compute_structures_main_direction()
+
+            
+    def fit_psd_trend(self, f_lim = 1e-2, in_db=True, model_type='vonkarman',directional=True):
         """
         Function to fit a model to the 2D PSD. A Bode-type function is fitted with a pole and a zero.
         The function is of the shape H(f) = A * ((f ** 2 + f01 ** 2)/(f ** 2 + f02 ** 2)) ** an1
@@ -868,20 +1096,31 @@ class SARProcessor:
                 Flag for indicating if the input PSD is in dBs 
         """ 
 
-        # Get the frequency values and generate a 2D meshgrid
-        fx = self.psd['freq_x'].values
-        fy = self.psd['freq_y'].values
-        FX, FY = np.meshgrid(fx, fy, indexing='xy')
+        if directional == False:
+            # Get the frequency values and generate a 2D meshgrid
+            fx = self.psd['freq_x'].values
+            fy = self.psd['freq_y'].values
+            FX, FY = np.meshgrid(fx, fy, indexing='xy')
 
-        # Compute the radial frequency as the quadratic sum of f_x and f_y
-        F = np.hypot(FX, FY)
+            # Compute the radial frequency as the quadratic sum of f_x and f_y
+            F = np.hypot(FX, FY)
 
-        # Get the psd and phase coherence values from the class attributes
-        psd = self.psd.values
-        coh = self.phase_coherence.values
+            # Get the psd and phase coherence values from the class attributes
+            psd = self.psd.values
+            coh = self.phase_coherence.values
+        else:
+            F = self.R[1,:]
+            psd = self.S_f
+
+            # It will be always in linear units
+            if in_db == True:
+                psd = 10*np.log10(psd)
+
+        # psd = 10**(psd/10)*coh
+        # psd = 10*np.log10(psd/np.max(psd))
 
         # Mask out the PSD, F and phase coherence values at frequencies <= f_lim
-        mask = F <= f_lim
+        mask = (F <= f_lim)
         psd_fit = psd[mask]
         F_fit = F[mask]
 
@@ -893,51 +1132,278 @@ class SARProcessor:
             psd_lin_fit = psd_fit
             psd_lin_all = psd
 
-        good = (F_fit > 0) & np.isfinite(psd_lin_fit) & (psd_lin_fit > 0)
-        f = F_fit[good].ravel()
-        y = 10*np.log10(psd_lin_fit[good].ravel())     # log10 of measured power
+        if model_type == 'erf':
+            
+            good = np.isfinite(psd_lin_fit) & (psd_lin_fit > 0)
+            f = F_fit[good].ravel()
+            y = 10*np.log10(psd_lin_fit[good].ravel())     # log10 of measured power
+            # Define the model function in dBs
+            def residual(p):
+                A, an1, f01 = p
+                # model = 10*(np.log10(A) + (an1)*np.log10((f**2+f01**2)) + an2*np.log10(f**2+f02**2))
+                weight = (1+erf((-f01)/(an1*(2)**(1/2)))) + 1
+                model = A*(-(1+erf((f-f01)/(an1*(2)**(1/2)))))
+                return (model - y)*weight
 
-        # Define the model function in dBs
-        def residual(p):
-            A, an1, f01, f02 = p
-            model = 10*(np.log10(A) + an1*np.log10(f**2+f01**2) + (-an1)*np.log10(f**2+f02**2))
-            return model - y
+            # initial guess for fitting params
+            f01 = 5e-4
+            an1_0 = 1e-5
+            A0 = 15#np.min(10**(y/10.0))
+            p0 = [A0, an1_0, f01]
 
-        # initial guess for fitting params
-        f01 = 1e-5
-        f02 = 1e-3
-        an1_0 = -2
-        A0 = np.min(10**(y/10.0))
-        p0 = [A0, an1_0, f01, f02]
+            # Fitting bounds definition
+            bounds = ([0.0, 0.0, 0.0],
+                        [ 100.0, 1e-3, 1e-3])
 
-        # Fitting bounds definition
-        bounds = ([0.0, -10.0, 0, 0],
-                    [ 50.0, 0.0, 1e-2, 1e-2])
+            # Fitting of the model to the PSD through least squares
+            result = least_squares(
+                residual, p0,
+                bounds=bounds,
+            )
 
-        # Fitting of the model to the PSD through least squares
-        result = least_squares(
-            residual, p0,
-            bounds=bounds,
-        )
+            # Save the fitting RMSE
+            fit_rmse = np.sqrt(np.mean(residual(result.x)**2))
 
-        # Save the fitting RMSE
-        fit_rmse = np.sqrt(np.mean(residual(result.x)**2))
+            # Save the fitting result variables
+            A, an1, f01 = result.x
 
-        # Save the fitting result variables
-        A, an1, f01, f02 = result.x
-
-        # Obtain the modelled psd and detrended psd
-        with np.errstate(divide='ignore', invalid='ignore'):
-            model_psd = np.where(F > 0, A*(F**2+f01**2)**an1 * (F**2+f02**2)**(-an1), np.nan)
-            detrended_psd = np.where(F > 0, psd_lin_all / model_psd, np.nan)
-
-        if in_db:
+            
+            # Obtain the modelled psd and detrended psd
             with np.errstate(divide='ignore', invalid='ignore'):
-                detrended_psd = 10.0 * np.log10(detrended_psd)
-                model_psd = 10.0 * np.log10(model_psd)
+                model_psd = 10**(A*(-(1+erf((F-f01)/(an1*(2)**(1/2)))))/10)
+                detrended_psd = psd_lin_all / model_psd
 
-        return A, an1, f01, f02, detrended_psd, model_psd, fit_rmse
-    
+            if in_db:
+                with np.errstate(divide='ignore', invalid='ignore'):
+                    detrended_psd = 10.0 * np.log10(detrended_psd)
+                    model_psd = 10.0 * np.log10(model_psd)
+
+            an2 = an3 = an4 = f02 = f03 = f04 = C = None
+
+            return A, an1, an2, an3, an4, f01, f02, f03, f04, C, detrended_psd, model_psd, fit_rmse
+        
+        elif model_type == 'bode':
+
+            good = (F_fit > 0) & np.isfinite(psd_lin_fit) & (psd_lin_fit > 0)
+            f_good = F_fit[good].ravel()
+            y_good = psd_lin_fit[good].ravel()  # Keep this in LINEAR power for now
+
+            # --- 2. Create the log-spaced frequency array ---
+            # Choose how many points you want. 500 is usually plenty.
+            n_points = 500
+            f_log_space = np.logspace(np.log10(f_good.min()), 
+                                    np.log10(f_good.max()), 
+                                    n_points)
+
+            # --- 3. Interpolate in log-log space ---
+            # We convert to log10 first to ensure slopes are preserved
+            log_f_good = np.log10(f_good)
+            log_y_good = np.log10(y_good)
+
+            log_f_new = np.log10(f_log_space)
+
+            # np.interp does linear interpolation, but since we're in log-log space,
+            # a linear interp here corresponds to a power-law fit between points.
+            log_y_new = np.interp(log_f_new, log_f_good, log_y_good)
+
+            # --- 4. Convert back to dB for your residual function ---
+            # y = 10 * log10(power) = 10 * log_y_new
+            f = f_log_space            # Now log-spaced!
+            y = 10 * log_y_new         # Still in dB
+            # Define the model function in dBs
+            def residual(p):
+                # Unpack parameters
+                A, an1, an2, an3, f01, f02, f03, zeta1, zeta2, zeta3 = p
+                
+                log_f = np.log10(f)
+                
+                # Corrected Helper function for 2nd-order term
+                def second_order_term(log_f_arr, log_f0, zeta):
+                    # Convert back to linear space for the polynomial calculation
+                    f_lin = 10**log_f_arr
+                    f0_lin = 10**log_f0
+                    
+                    f2 = f_lin**2
+                    f02 = f0_lin**2
+                    
+                    # Polynomial: f^4 + f0^4 + 2*f^2*f0^2*(2*zeta^2 - 1)
+                    # Equivalent to: (f^2 - f0^2)^2 + (2*zeta*f*f0)^2
+                    inside_log = f2**2 + f02**2 + 2 * f2 * f02 * (2 * zeta**2 - 1)
+                    
+                    # Return log10 of the polynomial, with a tiny floor to prevent log10(0)
+                    return np.log10(np.maximum(inside_log, 1e-30))
+
+                # Calculate terms using the helper function
+                term1 = second_order_term(log_f, np.log10(f01), zeta1)
+                term2 = second_order_term(log_f, np.log10(f02), zeta2)
+                term3 = second_order_term(log_f, np.log10(f03), zeta3)
+
+                # Baseline in log10 space
+                log10_baseline = np.log10(A) + an1 * term1 + an2 * term2 + an3 * term3
+                
+                # Convert baseline to linear power
+                baseline_linear = 10 ** log10_baseline
+                
+                # Swell calculation (Gaussian bump in linear space)
+                # swell_linear = H * np.exp(-((f - kp)**2) / (2 * sigma**2))
+                
+                # Combine and convert back to dB
+                total_signal_linear = baseline_linear# + swell_linear
+                model_db = 10 * np.log10(total_signal_linear)
+
+                # weights = np.ones(model_db.shape)
+                # weights[:10] = 2
+                return (model_db - y)#*weights
+
+            # initial guess for fitting params
+            f01 = 1e-4
+            f02 = 1e-3
+            f03 = 1e-2
+            an1_0 = -1
+            an2_0 = 1
+            an3_0 = -1
+            peak_db = np.max(y)
+            an4_0 = 0.707 # 3rd pole damping
+            f04 = 0.707 # 2nd pole damping
+            C_0 = 0.707 # 1st pole damping 
+            A0 = 10**((peak_db)/10.0) / ((f01**(2*an1_0)) * (f02**(2*an2_0)) * (f03**(2*an3_0))) # * (f04**(2*an4_0)))
+            A0 = 1e-8
+            p0 = [A0, an1_0, an2_0, an3_0, f01, f02, f03, C_0, f04, an4_0]
+
+            # Fitting bounds definition
+            bounds = ([0.0, -20.0, 0.0, -5.0, 0.0, 5e-4, 5e-3, 0.1, 0.1, 0.1],
+                        [ 1e-4, 0.0, 5.0, 0.0, 5e-4, 5e-3, 5e-2,  5.0, 5.0, 2.0])
+
+            # Fitting of the model to the PSD through least squares
+            result = least_squares(
+                residual, p0,
+                bounds=bounds,
+                xtol=1e-10, 
+                ftol=1e-10
+            )
+
+            # Save the fitting RMSE
+            fit_rmse = np.sqrt(np.mean(residual(result.x)**2))
+
+            # an3 = an3_0
+            # f03 = f03
+            # an4 = an4_0
+            # f04 = f04
+            # C = C_0
+            # Save the fitting result variables
+            A, an1, an2, an3, f01, f02, f03, C, f04, an4 = result.x
+
+            # Obtain the modelled psd and detrended psd
+            # Obtain the modelled psd and detrended psd
+            with np.errstate(divide='ignore', invalid='ignore'):
+
+                # 1. Calculate baseline in linear space using the 2nd-order (damped) model
+                # Helper function applied to the full array F
+                def second_order_term_all(F_arr, f0, zeta):
+                    f2 = F_arr**2
+                    f02 = f0**2
+                    # Polynomial representing the squared magnitude of a 2nd-order pole
+                    inside_log = f2**2 + f02**2 + 2 * f2 * f02 * (2 * zeta**2 - 1)
+                    return np.log10(inside_log)
+
+                term1_all = second_order_term_all(F, f01, C)
+                term2_all = second_order_term_all(F, f02, f04)
+                term3_all = second_order_term_all(F, f03, an4)
+
+                # Calculate total signal in dB
+                signal_db_all = 10 * (np.log10(A) + an1 * term1_all + an2 * term2_all + an3 * term3_all)
+                
+                # 2. Convert baseline to linear
+                baseline_psd_lin = 10 ** (signal_db_all / 10.0)
+                
+                # 3. Add the Gaussian swell in linear space
+                # (Using your variable names H, kp, sigma here. If you kept C, f04, an4, adjust accordingly)
+                
+                # 4. Combine
+                total_model_lin = baseline_psd_lin 
+                
+                # 5. Apply masks (where F > 0)
+                model_psd_lin = np.where(F > 0, total_model_lin, np.nan)
+                detrended_psd = np.where(F > 0, psd_lin_all / model_psd_lin, np.nan)
+
+            if in_db:
+                with np.errstate(divide='ignore', invalid='ignore'):
+                    detrended_psd = 10.0 * np.log10(detrended_psd)
+                    model_psd_lin = 10.0 * np.log10(model_psd_lin)
+
+            # Return model_psd_lin (which is now in dB if in_db is True)
+            return A, an1, an2, an3, an4, f01, f02, f03, f04, C, detrended_psd, model_psd_lin, fit_rmse
+        
+        elif model_type == 'vonkarman':
+        
+        
+            good = F_fit > 0 & np.isfinite(psd_lin_fit) & (psd_lin_fit > 0)
+            f = F_fit[good].ravel()
+            y = 10*np.log10(psd_lin_fit[good].ravel())     # log10 of measured power
+            
+            # Define the model function in dBs
+            def residual(p):
+
+                 # C_db is now the noise floor in decibels
+                an1, an2 = p
+
+                # 1. Calculate the Signal part in dB (exactly as you had it)
+                model_db = 10*(np.log10(an1*(f)**(-5/3)+an2*(f)**(-3)))# + \
+                            # an3*np.log10(f**2+f03**2))#  + an4*np.log10(f**2+f04**2))
+                
+                return (model_db - y)
+
+            # initial guess for fitting params
+            an1 = 1e-7
+            an2 = 1e-7
+            
+            p0 = [an1, an2]
+
+            # Fitting bounds definition
+            bounds = ([0.0, 0.0],
+                        [1e10, 1e10])
+
+            # Fitting of the model to the PSD through least squares
+            result = least_squares(
+                residual, p0,
+                bounds=bounds,
+                xtol=1e-10, 
+                ftol=1e-10
+            )
+
+            # Save the fitting RMSE
+            fit_rmse = np.sqrt(np.mean(residual(result.x)**2))
+
+            A = np.nan
+            f01 = np.nan
+            an3 = np.nan
+            an4 = np.nan
+            f02 = np.nan
+            f03 = np.nan
+            f04 = np.nan
+            C = np.nan
+            
+            # Save the fitting result variables
+            an1, an2 = result.x
+
+            # Obtain the modelled psd and detrended psd
+            with np.errstate(divide='ignore', invalid='ignore'):
+                
+                # Calculate model in dB, then convert to linear for the detrending division
+                signal_db_all = 10*(np.log10(an1*(2*np.pi*F)**(-5/3)+an2*(2*np.pi*F)**(-3)))# + \
+                            # an3*np.log10(F**2+f03**2))#  + an4*np.log10(F**2+f04**2))
+                
+                model_psd_lin = np.where(F > 0, 10**(signal_db_all/10.0), np.nan)
+                detrended_psd = np.where(F > 0, psd_lin_all / model_psd_lin, np.nan)
+
+            if in_db:
+                with np.errstate(divide='ignore', invalid='ignore'):
+                    detrended_psd = 10.0 * np.log10(detrended_psd)
+                    model_psd_lin = 10.0 * np.log10(model_psd_lin)
+
+            # Return model_psd_lin (which is now in dB if in_db is True)
+            return A, an1, an2, an3, an4, f01, f02, f03, f04, C, detrended_psd, model_psd_lin, fit_rmse
+
     def compute_max_psd_component_f(self, f_bins=np.arange(1e-4, 5e-3, 1e-4),theta_bins=np.deg2rad(np.arange(0, 181, 15))):
             """
             Obtains binned PSD statistics in bins of frequency and polar angle theta.

@@ -134,19 +134,19 @@ class FINO1Processor:
             # Set the time index as column and change the type to datetime
             data_df = data_df.reset_index()
 
-            anchor_date = pd.Timestamp("2016-01-01")
+            anchor_date = pd.Timestamp("1950-01-01")
             first_value = data_df["TIME"].iloc[0]
 
             # Subtract the starting offset to get relative elapsed days, then convert to Timedelta
             data_df["TIME"] = anchor_date + pd.to_timedelta(
-                data_df["TIME"] - first_value, unit="D"
+                data_df["TIME"], unit="D"
             )
 
             # Round to nearest minute to clean up floating point imprecision
             data_df["TIME"] = data_df["TIME"].dt.round("min")
 
             # Check if temperature at 0 m by the metmast is valid, and remove it if not
-            if data_df['TEMP_0m'].mean() < -20:
+            if 'TEMP_0m' in data_df.columns and data_df['TEMP_0m'].mean() < -20:
                 data_df = data_df.drop(columns=['TEMP_0m'])
 
             # Check if a dataframe is existent and update it with the new one

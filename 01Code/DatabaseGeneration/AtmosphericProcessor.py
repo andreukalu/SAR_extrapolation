@@ -52,23 +52,23 @@ class AtmosphericProcessor:
 
         # Get closest available altitudes to z2 for each variable
         self.z2_closest, self.z2_var_name = self.get_closest_altitude('WSPD', self.z2)
+
+        self.convert_to_kelvin()  # Convert temperature to Kelvin
+        self.convert_to_pascal()  # Convert pressure to Pascal
         
         # Interpolate variables between the two altitudes z1 and z2
         if self.z1 == 0: # Special case when z1 is 0, we set the values at z1 to 0 for wind speed and 98% for relative humidity
             self.internal_df["WSPD_z1"] = 0.0  # Set wind speed at sea level to 0 m/s
-            self.internal_df["RELH_z1"] = 98.0  # Set relative humidity at sea level to 98%
+            self.internal_df[["RELH_z1","RELH_z2"]] = self.extrapolate_relative_humidity([self.z1, self.z2_closest])  # Set relative humidity at sea level to 98%
+            print(self.internal_df[['RELH_z1','RELH_z2']].head(),flush=True)
         else:
             self.internal_df[["WSPD_z1"]] = self.interpolate_variable('WSPD', self.z1)
-            self.internal_df[["RELH_z1"]] = self.interpolate_variable('RELH', self.z1)
+            self.internal_df[["RELH_z1","RELH_z2"]] = self.interpolate_variable('RELH', [self.z1, self.z2_closest])
 
         self.internal_df["WSPD_z2"] = self.internal_df[self.z2_var_name]  # Set wind speed at z2 to the closest available value
-        self.internal_df["RELH_z2"] = self.interpolate_variable('RELH', self.z2_closest)
         self.internal_df["TEMP_z2"] = self.interpolate_variable('DRYT', self.z2_closest)
         self.internal_df["TEMP_z1"] = self.internal_df["TEMP_0m"]
         self.internal_df[["ATMP_z1","ATMP_z2"]] = self.interpolate_variable('ATMP', [self.z1, self.z2_closest])
-        
-        self.convert_to_kelvin()  # Convert temperature to Kelvin
-        self.convert_to_pascal()  # Convert pressure to Pascal
         
     ######### Signal Processing Methods ############################
     def get_closest_altitude(self, var_name, target_altitude):
@@ -119,15 +119,51 @@ class AtmosphericProcessor:
         else:
             selected_columns = [col for col in columns if col.startswith(var_name) and "MAX" not in col and "MIN" not in col and "MC" not in col and "VAR" not in col]
 
-            # Sort the selected columns based on altitude and get the corresponding altitudes
-            sorted_columns = sorted(selected_columns, key=lambda x: int(x.split('_')[-1][:-1]))  # Sort by altitude
+        # Sort the selected columns based on altitude and get the corresponding altitudes
+        sorted_columns = sorted(selected_columns, key=lambda x: int(x.split('_')[-1][:-1]))  # Sort by altitude
         altitudes = [int(col.split('_')[-1][:-1]) for col in sorted_columns]
-        var_data = self.df[sorted_columns].values
+        var_data = self.internal_df[sorted_columns].values
         
         # Perform linear interpolation between the two altitudes
         interpolated_values = scipy.interpolate.interp1d(altitudes, var_data, axis=1, bounds_error=False, fill_value="extrapolate")(z)
 
         return interpolated_values
+
+    def extrapolate_relative_humidity(self, z):
+        """
+        Extrapolate relative humidity to sea level (z1 = 0 m) using the closest available altitude.
+
+        Returns:
+        extrapolated_rh : np.ndarray
+            Extrapolated relative humidity values at sea level (z1 = 0 m).
+        """
+        # Extract the variables data from the DataFrame
+        columns = self.df.columns
+        temp_columns = [col for col in columns if col.startswith('DRYT') and "MAX" not in col and "MIN" not in col and "MC" not in col and "VAR" not in col]
+        rh_columns = [col for col in columns if col.startswith('RELH') and "MAX" not in col and "MIN" not in col and "MC" not in col and "VAR" not in col]
+
+        # Sort the selected columns based on altitude and get the corresponding altitudes
+        temp_columns = sorted(temp_columns, key=lambda x: int(x.split('_')[-1][:-1]))  # Sort by altitude
+        rh_columns = sorted(rh_columns, key=lambda x: int(x.split('_')[-1][:-1]))  # Sort by altitude
+        wvp = self.water_vapor_pressure(self.internal_df[temp_columns].values, self.internal_df[rh_columns].values)  # Water vapor pressure at available altitudes
+
+        altitudes = [int(col.split('_')[-1][:-1]) for col in rh_columns]
+
+        # Perform linear interpolation between the two altitudes
+        interpolated_wvp = scipy.interpolate.interp1d(altitudes, wvp, axis=1, bounds_error=False, fill_value="extrapolate")(z)
+        interpolated_wvp = np.maximum(interpolated_wvp, 0.0)
+
+        Ts = self.interpolate_variable('DRYT', z)
+        Ts[:,0] = self.internal_df["TEMP_0m"]
+        
+        # Saturation vapor pressure e_s(T_target) in Pa
+        T_C = Ts - 273.15
+        e_s_target = 611.2 * np.exp((17.67 * T_C) / (T_C + 243.5))
+
+        extrapolated_rh = (interpolated_wvp / np.maximum(e_s_target, 1e-6)) * 100.0
+        extrapolated_rh = np.clip(extrapolated_rh, 0.0, 100.0)
+
+        return extrapolated_rh
 
     ######### Atmospheric Methods ##################################
     def convert_to_kelvin(self):
@@ -176,14 +212,18 @@ class AtmosphericProcessor:
         U2 = self.internal_df[f"WSPD_z2"].values
 
         # Calculate the bulk Richardson number for each time step
-        Ri = np.array([self.bulk_Richardson_number(T1[i], RH1[i], T2[i], RH2[i], P1[i], P2[i], U1[i], U2[i]) for i in range(len(T1))])
+        Ri, delta_theta = np.array([
+            self.bulk_Richardson_number(T1[i], RH1[i], T2[i], RH2[i], P1[i], P2[i], U1[i], U2[i])
+            for i in range(len(T1))
+        ]).T
 
         # Add the bulk Richardson number to the internal DataFrame
         self.internal_df["Ri"] = Ri
+        self.internal_df["delta_theta"] = delta_theta
 
         return self.internal_df
 
-    def bulk_Richardson_number(self, T1, RH1, T2, RH2, P1, P2, U1, U2, delta_U_lim = 2):
+    def bulk_Richardson_number(self, T1, RH1, T2, RH2, P1, P2, U1, U2, delta_U_lim = 0.1):
         """
         Calculate the bulk Richardson number between two altitudes.
 
@@ -214,14 +254,14 @@ class AtmosphericProcessor:
         delta_theta = theta2 - theta1  # Virtual potential temperature difference
         delta_u = U2 - U1  # Wind speed difference
         if delta_u < delta_U_lim:
-            return np.nan
+            return np.nan, np.nan
         delta_z = self.z2 - self.z1  # Altitude difference
         mean_theta = (theta1 + theta2) / 2  # Mean virtual potential temperature
 
         # Calculate the bulk Richardson number
         Ri = (self.g / mean_theta) * (delta_theta / delta_z) / ((delta_u / delta_z) ** 2)
         
-        return Ri
+        return Ri, delta_theta / delta_z
 
     def compute_wind_shear_exponent(self):
         """
